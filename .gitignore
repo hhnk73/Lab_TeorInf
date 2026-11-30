@@ -1,0 +1,19 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# IDE and local settings
+.idea/
+.vscode/
+.env
+params.json
+
+# Generated files
+/data/*
+!/data/enwik5
+/results/
+/evidence/
+/preliminary.json
