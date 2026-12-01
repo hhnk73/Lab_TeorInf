@@ -17,6 +17,7 @@ params.json
 /results/
 /evidence/
 /preliminary.json
-
 *.iml
 make_slides.py
+*.tmp
+/results.json

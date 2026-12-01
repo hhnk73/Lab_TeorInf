@@ -37,6 +37,44 @@ class CodecTests(unittest.TestCase):
                     codec.decompress(packed, restored)
                     self.assertEqual(raw, restored.read_bytes())
 
+    def test_invalid_archive_preserves_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            packed = Path(directory) / 'bad.dat'
+            restored = Path(directory) / 'restored'
+            packed.write_bytes(b'')
+            with self.assertRaises(ValueError):
+                codec.decompress(packed, restored)
+            self.assertFalse(restored.exists())
+            restored.write_bytes(b'previous result')
+            with self.assertRaises(ValueError):
+                codec.decompress(packed, restored)
+            self.assertEqual(restored.read_bytes(), b'previous result')
+
+    def test_same_path_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'source'
+            source.write_bytes(b'keep me')
+            with self.assertRaises(ValueError):
+                codec.compress(source, source)
+            with self.assertRaises(ValueError):
+                codec.decompress(source, source)
+            self.assertEqual(source.read_bytes(), b'keep me')
+
+    def test_baseline_empty_archive_rejected(self):
+        import main as baseline
+        old = baseline.path_to_file, baseline.path_to_compressed, baseline.path_to_decompressed
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                baseline.path_to_file = str(Path(directory) / 'source')
+                baseline.path_to_compressed = str(Path(directory) / 'packed')
+                baseline.path_to_decompressed = str(Path(directory) / 'restored')
+                Path(baseline.path_to_compressed).write_bytes(b'')
+                with self.assertRaises(ValueError):
+                    baseline.decompression()
+                self.assertFalse(Path(baseline.path_to_decompressed).exists())
+        finally:
+            baseline.path_to_file, baseline.path_to_compressed, baseline.path_to_decompressed = old
+
     def test_header(self):
         import io
         for value in (0, 127, 128, 16383, 16384, 100000, 2**64-1):

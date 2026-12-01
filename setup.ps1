@@ -1,10 +1,23 @@
+param([switch]$Run)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
-py -3.13 -m venv .venv
-if ($LASTEXITCODE -ne 0) { throw 'venv creation failed; install Python 3.13' }
-& .\.venv\Scripts\python.exe -m pip install --upgrade pip
-if ($LASTEXITCODE -ne 0) { throw 'pip upgrade failed' }
-& .\.venv\Scripts\python.exe -m pip install numpy==2.3.5
-if ($LASTEXITCODE -ne 0) { throw 'NumPy installation failed' }
-& .\.venv\Scripts\python.exe -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
-if ($LASTEXITCODE -ne 0) { throw 'PyTorch installation failed' }
+$runnerArgs = @('setup_env.py')
+if ($Run) { $runnerArgs += '--run' }
+if (Get-Command py -ErrorAction SilentlyContinue) {
+    foreach ($version in @('-3.13', '-3.14', '-3.12', '-3.11')) {
+        $found = $false
+        try {
+            & py $version -c 'import sys; sys.exit(0 if sys.maxsize > 2**32 else 1)' 2>$null
+            $found = ($LASTEXITCODE -eq 0)
+        } catch { $found = $false }
+        if ($found) {
+            & py $version @runnerArgs
+            exit $LASTEXITCODE
+        }
+    }
+}
+if (Get-Command python -ErrorAction SilentlyContinue) {
+    & python @runnerArgs
+    exit $LASTEXITCODE
+}
+throw 'Install 64-bit Python 3.13 or 3.14 from python.org and run this command again.'

@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import io
 import time
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -11,10 +12,12 @@ import torch
 import bwt
 import weighted_changes
 import neural
+from safe_io import atomic_output, require_distinct, write_verified
 from ArithmeticCoder import ArithmeticEncoder, ArithmeticDecoder, BitOutputStream, BitInputStream
 
 MAGIC = b'WGC2'
 DEFAULT = (80, 4, 320, 4, 251)
+ROOT = Path(__file__).resolve().parent
 
 
 class KeepOpen(io.BytesIO):
@@ -78,6 +81,7 @@ def offsets(coder, labels, buckets, values=None):
 
 
 def compress(source, target, config=DEFAULT):
+    require_distinct(source, target)
     with neural.settings(config):
         pass
     if torch.get_num_threads() != 1:
@@ -94,7 +98,7 @@ def compress(source, target, config=DEFAULT):
         with contextlib.closing(BitOutputStream(buffer)) as stream:
             neural.process(True, labels, len(buckets), ArithmeticEncoder(32, stream), config)
     payload = buffer.getvalue()
-    with open(target, 'wb') as out:
+    with atomic_output(target) as out:
         out.write(MAGIC)
         for value in (len(raw), len(values), primary, *config, len(payload)):
             write_uint(out, value)
@@ -107,11 +111,12 @@ def compress(source, target, config=DEFAULT):
 
 
 def decompress(source, target):
+    require_distinct(source, target)
     if torch.get_num_threads() != 1:
         raise ValueError('Use torch.set_num_threads(1) for reproducible coding')
     with open(source, 'rb') as inp:
         if read_exact(inp, 4) != MAGIC:
-            raise ValueError('Invalid signature')
+            raise ValueError('Invalid WGC2 signature: select the file produced by codec.py compress, not a baseline archive')
         original_size, count, primary = (read_uint(inp) for _ in range(3))
         config = tuple(read_uint(inp) for _ in range(5))
         payload_size = read_uint(inp)
@@ -133,29 +138,36 @@ def decompress(source, target):
     ranks = bwt.zero_run_decode(values, original_size)
     transformed = weighted_changes.transform(ranks, config[4], inverse=True)
     raw = bwt.decode(transformed, primary)
+    if len(raw) != original_size:
+        raise ValueError(f'Restored size mismatch: {len(raw)} != {original_size}')
     if hashlib.sha256(raw).digest() != digest:
         raise ValueError('SHA-256 mismatch')
-    Path(target).write_bytes(raw)
+    write_verified(target, raw)
 
 
 def cli():
     parser = argparse.ArgumentParser(description='BWT + weighted MTF + RLE + grouped LSTM arithmetic coding')
-    parser.add_argument('mode', choices=['compress', 'decompress', 'both'])
-    parser.add_argument('--input', default='data/enwik5')
-    parser.add_argument('--compressed', default='data/enwik5_improved.dat')
-    parser.add_argument('--output', default='data/enwik5_restored')
+    parser.add_argument('mode', nargs='?', default='both', choices=['compress', 'decompress', 'both'])
+    parser.add_argument('--input', default=str(ROOT / 'data/enwik5'))
+    parser.add_argument('--compressed', default=str(ROOT / 'data/enwik5_improved.dat'))
+    parser.add_argument('--output', default=str(ROOT / 'data/enwik5_restored'))
     parser.add_argument('--config', nargs=5, type=int, default=DEFAULT, metavar=('BATCH', 'WINDOW', 'HIDDEN', 'THRESHOLD', 'DECAY'))
     args = parser.parse_args()
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
+    if args.mode == 'both':
+        require_distinct(args.input, args.compressed, args.output)
     if args.mode in ('compress', 'both'):
+        print(f'Encoding {Path(args.input).resolve()} ({Path(args.input).stat().st_size} bytes) ...', flush=True)
         start = time.perf_counter()
         compress(args.input, args.compressed, args.config)
-        print(f'Encoding: {time.perf_counter()-start:.3f} s; {Path(args.compressed).stat().st_size} bytes', flush=True)
+        print(f'Encoding: {time.perf_counter()-start:.3f} s; {Path(args.compressed).stat().st_size} bytes -> {Path(args.compressed).resolve()}', flush=True)
     if args.mode in ('decompress', 'both'):
+        print(f'Decoding {Path(args.compressed).resolve()} ... output is replaced only after verification.', flush=True)
         start = time.perf_counter()
         decompress(args.compressed, args.output)
-        print(f'Decoding: {time.perf_counter()-start:.3f} s', flush=True)
+        print(f'Decoding: {time.perf_counter()-start:.3f} s; {Path(args.output).stat().st_size} bytes -> {Path(args.output).resolve()}', flush=True)
+        print(f'SHA-256 verified: {hashlib.sha256(Path(args.output).read_bytes()).hexdigest()}', flush=True)
     if args.mode == 'both':
         if Path(args.input).read_bytes() != Path(args.output).read_bytes():
             raise RuntimeError('Round trip failed')
@@ -163,4 +175,8 @@ def cli():
 
 
 if __name__ == '__main__':
-    cli()
+    try:
+        cli()
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f'ERROR: {exc}', file=sys.stderr, flush=True)
+        raise SystemExit(1) from exc

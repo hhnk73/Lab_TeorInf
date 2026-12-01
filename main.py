@@ -13,6 +13,8 @@ import torch
 import torch.nn as nn
 import numpy as np
 from contextlib import closing
+from pathlib import Path
+from safe_io import atomic_output, require_distinct, write_verified
 import traceback
 from ArithmeticCoder import (
     ArithmeticEncoder,
@@ -49,7 +51,7 @@ SEED = 1234
 path_to_file = "data/enwik5"
 path_to_compressed = path_to_file + "_compressed.dat"
 path_to_decompressed = path_to_file + "_decompressed.dat"
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+device = torch.device("cpu")
 
 def reset_seed():
     random.seed(SEED)
@@ -295,7 +297,8 @@ def process(compress, length, vocab_size, coder, data):
         coder.finish()
 
 def compression():
-    raw = open(path_to_file, "rb").read()
+    require_distinct(path_to_file, path_to_compressed)
+    raw = Path(path_to_file).read_bytes()
     vocab = sorted(set(raw))
 
     vocab_size = max(1, len(vocab))
@@ -305,7 +308,7 @@ def compression():
 
     length = len(int_list)
 
-    with open(path_to_compressed, "wb") as out:
+    with atomic_output(path_to_compressed) as out:
         out.write(length.to_bytes(5, byteorder="big", signed=False))
 
         with closing(BitOutputStream(out)) as bitout:
@@ -325,36 +328,35 @@ def compression():
             )
 
 def decompression():
+    require_distinct(path_to_compressed, path_to_decompressed)
     with open(path_to_compressed, "rb") as inp:
-        length = int.from_bytes(inp.read(5), byteorder="big", signed=False)
-
-        with open(path_to_decompressed, "wb") as out:
-            with closing(BitInputStream(inp)) as bitin:
-                vocab = []
-
-                for i in range(256):
-                    bit = bitin.read()
-
-                    if bit == 1:
-                        vocab.append(i)
-
-                vocab_size = max(1, len(vocab))
-                output = [0] * length
-
-                decoder = ArithmeticDecoder(32, bitin)
-
-                process(
-                    compress=False,
-                    length=length,
-                    vocab_size=vocab_size,
-                    coder=decoder,
-                    data=output
-                )
-
-                idx2char = np.array(vocab, dtype=np.uint8)
-
-                for i in range(length):
-                    out.write(bytes((int(idx2char[output[i]]),)))
+        header = inp.read(5)
+        if len(header) != 5:
+            raise ValueError("Truncated baseline header")
+        if header.startswith(b'WGC2'):
+            raise ValueError("This is an improved archive; use codec.py decompress")
+        length = int.from_bytes(header, byteorder="big", signed=False)
+        with closing(BitInputStream(inp)) as bitin:
+            vocab = []
+            for i in range(256):
+                bit = bitin.read()
+                if bit not in (0, 1):
+                    raise ValueError("Truncated baseline alphabet")
+                if bit == 1:
+                    vocab.append(i)
+            if length and not vocab:
+                raise ValueError("Empty alphabet for nonempty input")
+            vocab_size = max(1, len(vocab))
+            output = [0] * length
+            decoder = ArithmeticDecoder(32, bitin)
+            process(False, length, vocab_size, decoder, output)
+            raw = bytes(vocab[i] for i in output)
+    # The baseline format has no stored checksum. If the original is available,
+    # compare before publishing the restored file (as in the benchmark).
+    original = Path(path_to_file)
+    if original.is_file() and raw != original.read_bytes():
+        raise ValueError("Baseline decoded bytes differ from the original")
+    write_verified(path_to_decompressed, raw)
 
 
 def md5_file(path):
@@ -383,17 +385,19 @@ def write_result(success, compression_ratio=None, time_spent=None, error=None, p
 
 def main():
     start = time.time()
+    torch.set_num_threads(1)
+    torch.set_num_interop_threads(1)
 
     try:
         reset_seed()
         reset_gpu_memory_stats()
 
         if mode == "compress" or mode == "both":
-            print('Encoding started')
+            print('Baseline encoding started', flush=True)
             compression()
 
         if mode == "decompress" or mode == "both":
-            print('Decoding started')
+            print('Baseline decoding started; output is written after completion', flush=True)
             decompression()
 
         hash_dec = md5_file(path_to_decompressed)
